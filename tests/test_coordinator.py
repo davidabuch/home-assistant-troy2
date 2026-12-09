@@ -1422,3 +1422,93 @@ async def test_contrary_sample_never_reenables_retry_even_if_position_recovers(h
         assert not runtime._commands
     finally:
         await runtime.async_shutdown()
+
+
+async def test_concurrent_targets_preflight_before_sibling_transmission(hass):
+    """A sibling's movement reports must not contaminate initial preflight."""
+    runtime, apis, _ = _runtime(hass, 3)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    all_sent = asyncio.Event()
+    events = []
+    sent = set()
+
+    def poll_for(index):
+        async def poll():
+            state = _state(runtime, index)
+            if index == 0 and not entered.is_set():
+                entered.set()
+                await release.wait()
+            if state.recovery is not None and not state.recovery.attempts:
+                events.append(("preflight", index))
+                if sent:
+                    # Reproduce a stray sibling reading during motor activity.
+                    return 83
+            return 100
+
+        return poll
+
+    def send_for(index):
+        async def send(position, **kwargs):
+            assert position == 25
+            events.append(("send", index))
+            sent.add(index)
+            if len(sent) == 3:
+                all_sent.set()
+
+        return send
+
+    for index, api in enumerate(apis):
+        api.shade.wired = False
+        _state(runtime, index).position = 100
+        api.async_get_position.side_effect = poll_for(index)
+        api.async_set_position.side_effect = send_for(index)
+
+    await runtime.async_start()
+    tasks = []
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        tasks = [
+            asyncio.create_task(runtime.async_ensure_position(api.shade.native_id, 25))
+            for api in apis
+        ]
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(all_sent.wait(), timeout=2)
+        assert {index for kind, index in events[:3] if kind == "preflight"} == {0, 1, 2}
+        assert all(kind == "send" for kind, _ in events[3:])
+    finally:
+        release.set()
+        await runtime.async_shutdown()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_preflight_barrier_allows_stop_and_failed_first_read(hass):
+    runtime, apis, _ = await _wireless_recovery_fixture(hass, 3)
+    tasks = []
+    try:
+        for index in (0, 1):
+            task = await _submit_and_dispatch(
+                runtime, runtime.async_ensure_position(f"{index:06X}", 100)
+            )
+            tasks.append(task)
+        await runtime._async_poll_state(_state(runtime, 0))
+        ready = runtime._commands[0]
+        assert ready.shade_id == "000000"
+        assert runtime._select_queued_command() is None
+        stop = asyncio.create_task(runtime.async_stop("000002"))
+        tasks.append(stop)
+        await asyncio.sleep(0)
+        selected = runtime._select_queued_command()
+        assert selected is not None and selected.shade_id == "000002"
+        runtime._commands.remove(selected)
+        await runtime._async_execute_command(selected)
+        await stop
+        assert runtime._select_queued_command() is None
+
+        apis[1].async_get_position.side_effect = Troy2TimeoutError("timeout")
+        await runtime._async_poll_state(_state(runtime, 1))
+        assert runtime._select_queued_command() is ready
+    finally:
+        await runtime.async_shutdown()
+        await asyncio.gather(*tasks, return_exceptions=True)

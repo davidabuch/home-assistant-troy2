@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.22
+
+- Complete initial fresh preflight reads for concurrent verified targets before transmitting sibling motor commands. Ordinary commands can bypass this barrier, and a failed initial read does not hold healthy targets indefinitely.
+- Keep conservative interruption on unexpected preflight position changes; report expected verified-service failures as Home Assistant errors rather than HTTP 500 exceptions.
+
 ## v0.3.21
 
 - Field commissioning follow-up: one wireless opening reported 85%, 81%, then 100%; v0.3.20 incorrectly classified the single backward report as a confirmed interruption.
