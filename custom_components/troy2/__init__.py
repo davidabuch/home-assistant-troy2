@@ -34,6 +34,7 @@ from .const import (
     MAX_WIRED_SPEED,
     MIN_WIRED_SPEED,
     PLATFORMS,
+    SERVICE_ENSURE_POSITION,
     SERVICE_SET_WIRED_SPEEDS,
 )
 from .coordinator import Troy2ControllerRuntime
@@ -124,6 +125,14 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             vol.Required(ATTR_SLOW_SPEED): speed_value,
         },
         func="async_set_wired_speeds",
+    )
+    service.async_register_platform_entity_service(
+        hass,
+        DOMAIN,
+        SERVICE_ENSURE_POSITION,
+        entity_domain=COVER_DOMAIN,
+        schema={vol.Required("position"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100))},
+        func="async_ensure_position",
     )
     return True
 
