@@ -12,9 +12,12 @@ from custom_components.troy2.api import (
     Troy2ConnectionError,
     Troy2ControllerContext,
     Troy2DiscoveryError,
+    Troy2EmptyCommandError,
     Troy2Error,
     Troy2HubApi,
+    Troy2NodeDiscoveryError,
     Troy2ShadeDescription,
+    Troy2TransientCommandError,
     Troy2TransientPositionError,
     _async_request,
     normalize_host,
@@ -546,3 +549,37 @@ async def test_unexpected_json_type_is_protocol_error() -> None:
 
     with pytest.raises(Troy2Error, match="Unexpected response type: list"):
         await _async_request(session, "http://troy/troy.cgi", "troy", {})
+
+
+@pytest.mark.parametrize("response", [
+    {"result": "true", "msg": "file empty"},
+    {"result": True, "msg": "file empty"},
+])
+async def test_empty_command_ack_is_not_address_failure(response) -> None:
+    api = _api(_shade("00124B0000000001", wired=False, node_id="1234"))
+    api._async_request = AsyncMock(return_value=response)
+    with pytest.raises(Troy2EmptyCommandError):
+        await api.async_open()
+    api._async_request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("response", [{"result": "true"}, {}, {"result": None}])
+async def test_incomplete_command_is_not_ack(response) -> None:
+    api = _api(_shade("00124B0000000001", wired=False, node_id="1234"))
+    api._async_request = AsyncMock(return_value=response)
+    with pytest.raises(Troy2TransientCommandError):
+        await api.async_set_position(25)
+    api._async_request.assert_awaited_once()
+
+
+async def test_incomplete_lookup_preserves_address() -> None:
+    api = _api(_shade("00124B0000000001", wired=False, node_id="1234"))
+    api._async_request = AsyncMock(side_effect=[
+        {"result": "true", "msg": "file empty"},
+        {"node": "0xABCD"},
+    ])
+    with pytest.raises(Troy2NodeDiscoveryError):
+        await api.async_resolve_wireless_node()
+    assert api.node_id == "1234"
+    assert await api.async_resolve_wireless_node()
+    assert api.node_id == "ABCD"

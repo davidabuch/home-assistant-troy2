@@ -85,6 +85,12 @@ async def async_get_config_entry_diagnostics(
                     1,
                 ),
                 "verification_required": snapshot.verification_required,
+                "command_status": snapshot.command_status,
+                "command_failure_category": snapshot.command_failure_category,
+                "command_failures": snapshot.command_failures,
+                "command_attempts": snapshot.command_attempts,
+                "command_acknowledged": snapshot.command_acknowledged,
+                "command_recovered": snapshot.command_recovered,
             }
             for api, snapshot in zip(runtime.apis, snapshots, strict=True)
         ],

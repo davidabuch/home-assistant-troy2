@@ -11,8 +11,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_components.troy2.api import (
+    Troy2CommandRecoveryError,
+    Troy2CommandSupersededError,
     Troy2ControllerContext,
+    Troy2EmptyCommandError,
     Troy2Error,
+    Troy2NodeAddressError,
+    Troy2NodeDiscoveryError,
     Troy2ShutdownError,
     Troy2TimeoutError,
     Troy2TransientPositionError,
@@ -907,3 +912,169 @@ async def test_runtime_can_reload_after_shutdown(hass) -> None:
     assert second.scheduler_running
     assert second.shade_snapshot("000000").available
     await second.async_shutdown()
+
+
+async def _wireless_recovery_fixture(hass, count=1):
+    runtime, apis, clock = _runtime(hass, count)
+    for api in apis:
+        api.shade.wired = False
+        api.async_resolve_wireless_node = AsyncMock(return_value=True)
+        api.async_get_position.return_value = 25
+    # Drive the production scheduler one step at a time with a fake clock.
+    # Only the background loop is replaced; dispatch and poll logic are real.
+    runtime._scheduler_task = asyncio.create_task(asyncio.Event().wait())
+    for state in runtime._states.values():
+        await runtime._async_poll_state(state)
+    return runtime, apis, clock
+
+
+async def _submit_and_dispatch(runtime, coro):
+    task = asyncio.create_task(coro)
+    await asyncio.sleep(0)
+    await runtime._async_execute_command(runtime._commands.popleft())
+    return task
+
+
+async def _poll_at(runtime, clock, times, index=0):
+    for now in times:
+        clock.now = now
+        await runtime._async_poll_state(_state(runtime, index))
+
+
+async def test_empty_command_recovery_only_retries_failed_shade(hass):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass, 3)
+    try:
+        apis[1].async_open.side_effect = [Troy2EmptyCommandError("file empty"), None]
+        tasks = [
+            await _submit_and_dispatch(runtime, runtime.async_open(api.shade.native_id))
+            for api in apis
+        ]
+        await tasks[0]
+        await tasks[2]
+        await _poll_at(runtime, clock, [2, 32, 62], index=1)
+        await runtime._async_execute_command(runtime._commands.popleft())
+        await tasks[1]
+        assert [api.async_open.await_count for api in apis] == [1, 2, 1]
+        assert apis[1].async_resolve_wireless_node.await_count == 0
+        assert runtime.shade_snapshot("000001").command_recovered
+        assert runtime.shade_snapshot("000001").command_status == "acknowledged"
+        apis[1].async_get_position.return_value = 100
+        await _poll_at(runtime, clock, [63], index=1)
+        assert runtime.shade_snapshot("000001").command_status == "target_observed"
+    finally:
+        await runtime.async_shutdown()
+
+
+async def test_ambiguous_command_observed_motion_never_replays(hass):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass)
+    try:
+        apis[0].async_open.side_effect = Troy2EmptyCommandError("file empty")
+        task = await _submit_and_dispatch(runtime, runtime.async_open("000000"))
+        apis[0].async_get_position.return_value = 45
+        await _poll_at(runtime, clock, [2])
+        await task
+        assert runtime.shade_snapshot("000000").command_status == "movement_observed"
+        assert not runtime.shade_snapshot("000000").command_acknowledged
+        assert apis[0].async_open.await_count == 1
+    finally:
+        await runtime.async_shutdown()
+
+
+async def test_incomplete_rediscovery_recovers_changed_address(hass):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass)
+    try:
+        apis[0].async_open.side_effect = [Troy2NodeAddressError("rejected"), None]
+        apis[0].async_resolve_wireless_node.side_effect = [
+            Troy2NodeDiscoveryError("file empty"), True,
+        ]
+        task = await _submit_and_dispatch(runtime, runtime.async_open("000000"))
+        await _poll_at(runtime, clock, [2, 4, 6, 10])
+        await runtime._async_execute_command(runtime._commands.popleft())
+        await task
+        assert apis[0].async_resolve_wireless_node.await_count == 2
+        assert apis[0].async_open.await_count == 2
+    finally:
+        await runtime.async_shutdown()
+
+
+async def test_recovery_exhaustion_stays_visible_after_successful_poll(hass):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass)
+    try:
+        apis[0].async_open.side_effect = Troy2EmptyCommandError("file empty")
+        task = await _submit_and_dispatch(runtime, runtime.async_open("000000"))
+        await _poll_at(runtime, clock, [2, 32, 62])
+        await runtime._async_execute_command(runtime._commands.popleft())
+        await _poll_at(runtime, clock, [110, 111])
+        with pytest.raises(Troy2CommandRecoveryError):
+            await task
+        snapshot = runtime.shade_snapshot("000000")
+        assert snapshot.available
+        assert snapshot.command_status == "recovery_exhausted"
+        assert snapshot.command_failure_category == "file_empty_command"
+        assert snapshot.command_failures == 2
+        assert apis[0].async_open.await_count == 2
+    finally:
+        await runtime.async_shutdown()
+
+
+@pytest.mark.parametrize("new_command", ["stop", "close", "position"])
+async def test_newer_wireless_command_supersedes_queued_retry(hass, new_command):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass)
+    try:
+        apis[0].async_open.side_effect = Troy2EmptyCommandError("file empty")
+        old = await _submit_and_dispatch(runtime, runtime.async_open("000000"))
+        await _poll_at(runtime, clock, [2, 32, 62])
+        new = asyncio.create_task(
+            runtime.async_set_position("000000", 40)
+            if new_command == "position"
+            else getattr(runtime, f"async_{new_command}")("000000")
+        )
+        await asyncio.sleep(0)
+        while runtime._commands:
+            await runtime._async_execute_command(runtime._commands.popleft())
+        with pytest.raises(Troy2CommandSupersededError):
+            await old
+        await new
+        assert apis[0].async_open.await_count == 1
+    finally:
+        await runtime.async_shutdown()
+
+
+async def test_ack_without_motion_is_not_verified_target(hass):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass)
+    try:
+        task = await _submit_and_dispatch(runtime, runtime.async_open("000000"))
+        await task
+        await _poll_at(runtime, clock, [4, 5, 6, 53, 91])
+        snapshot = runtime.shade_snapshot("000000")
+        assert snapshot.command_acknowledged
+        assert snapshot.command_status == "target_unverified"
+        assert apis[0].async_open.await_count == 1
+    finally:
+        await runtime.async_shutdown()
+
+
+async def test_shutdown_settles_pending_wireless_recovery(hass):
+    runtime, apis, _ = await _wireless_recovery_fixture(hass)
+    apis[0].async_open.side_effect = Troy2EmptyCommandError("file empty")
+    task = await _submit_and_dispatch(runtime, runtime.async_open("000000"))
+    await runtime.async_shutdown()
+    with pytest.raises(Troy2ShutdownError):
+        await task
+    assert apis[0].async_open.await_count == 1
+    assert _state(runtime, 0).recovery is None
+
+
+async def test_cancelled_caller_cannot_replay_pending_command(hass):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass)
+    try:
+        apis[0].async_open.side_effect = Troy2EmptyCommandError("file empty")
+        task = await _submit_and_dispatch(runtime, runtime.async_open("000000"))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _poll_at(runtime, clock, [2, 32, 62, 111])
+        assert not runtime._commands
+        assert apis[0].async_open.await_count == 1
+    finally:
+        await runtime.async_shutdown()

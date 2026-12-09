@@ -59,10 +59,46 @@ class Troy2TransientPositionError(Troy2Error):
     category = "transient_position"
 
 
+class Troy2IncompleteResponseError(Troy2Error):
+    """The response did not establish whether a command was delivered."""
+
+    category = "incomplete_response"
+
+
+class Troy2TransientCommandError(Troy2IncompleteResponseError):
+    """An incomplete wireless command acknowledgement."""
+
+    category = "transient_command"
+
+
+class Troy2EmptyCommandError(Troy2TransientCommandError):
+    """TRO.Y returned file empty, not proof of command delivery."""
+
+    category = "file_empty_command"
+
+
+class Troy2NodeDiscoveryError(Troy2Error):
+    """A wireless address lookup returned no usable network address."""
+
+    category = "node_discovery"
+
+
 class Troy2NodeAddressError(Troy2Error):
     """A wireless operation failed in a way consistent with a stale NWK ID."""
 
     category = "node_address"
+
+
+class Troy2CommandSupersededError(Troy2Error):
+    """A newer command invalidated an older command or recovery."""
+
+    category = "superseded"
+
+
+class Troy2CommandRecoveryError(Troy2Error):
+    """Bounded command recovery ended without sufficient evidence."""
+
+    category = "command_recovery"
 
 
 class Troy2ControllerContext:
@@ -265,37 +301,45 @@ class Troy2Api:
                 )
         return 100 - troy_position
 
-    async def async_open(self) -> None:
+    async def async_open(self, *, recover_node: bool = True) -> None:
         async with self._context.lock:
             if self._shade.wired:
                 await self._async_wired_command("UP")
-            else:
+            elif recover_node:
                 await self._async_retry_wireless(
                     lambda: self._async_wireless_command("UP")
                 )
+            else:
+                await self._async_wireless_command("UP")
             self._context.defer_position_polls()
 
-    async def async_close(self) -> None:
+    async def async_close(self, *, recover_node: bool = True) -> None:
         async with self._context.lock:
             if self._shade.wired:
                 await self._async_wired_command("DOWN")
-            else:
+            elif recover_node:
                 await self._async_retry_wireless(
                     lambda: self._async_wireless_command("DOWN")
                 )
+            else:
+                await self._async_wireless_command("DOWN")
             self._context.defer_position_polls()
 
-    async def async_stop(self) -> None:
+    async def async_stop(self, *, recover_node: bool = True) -> None:
         async with self._context.lock:
             if self._shade.wired:
                 await self._async_wired_command("STOP")
-            else:
+            elif recover_node:
                 await self._async_retry_wireless(
                     lambda: self._async_wireless_command("STOP")
                 )
+            else:
+                await self._async_wireless_command("STOP")
             self._context.defer_position_polls()
 
-    async def async_set_position(self, position: int) -> None:
+    async def async_set_position(
+        self, position: int, *, recover_node: bool = True
+    ) -> None:
         """Set a Home Assistant position after converting to TRO.Y's scale."""
         position = max(0, min(100, int(position)))
         troy_position = 100 - position
@@ -309,10 +353,12 @@ class Troy2Api:
                     await self._async_wired_command("DOWN")
                 else:
                     await self._async_set_wired_position(troy_position)
-            else:
+            elif recover_node:
                 await self._async_retry_wireless(
                     lambda: self._async_set_wireless_position(troy_position)
                 )
+            else:
+                await self._async_set_wireless_position(troy_position)
             self._context.defer_position_polls()
 
     async def async_set_wired_speeds(
@@ -382,8 +428,7 @@ class Troy2Api:
             "str3": str(troy_position),
         }
         data = await self._async_request(params)
-        if data.get("result") is not True:
-            raise Troy2NodeAddressError(f"TRO.Y rejected GOTO command: {data}")
+        self._check_wireless_command_response("GOTO", data)
 
     async def _async_retry_wireless(
         self,
@@ -394,20 +439,7 @@ class Troy2Api:
             return await operation()
         except Troy2NodeAddressError as original_error:
             try:
-                data = await self._async_request(
-                    {
-                        "cmd": "71",
-                        "int1": "31",
-                        "str1": self._shade.native_id,
-                    }
-                )
-                node = data.get("node")
-                if not isinstance(node, str) or not node:
-                    raise Troy2Error(
-                        "Unable to re-resolve wireless node for "
-                        f"{self._shade.native_id}: {data}"
-                    )
-                self._node_id = node.upper().removeprefix("0X")
+                await self._async_resolve_wireless_node()
             except Troy2Error as resolution_error:
                 raise original_error from resolution_error
             return await operation()
@@ -484,8 +516,49 @@ class Troy2Api:
             "str2": command,
         }
         data = await self._async_request(params)
-        if data.get("result") is not True:
+        self._check_wireless_command_response(command, data)
+
+    @staticmethod
+    def _check_wireless_command_response(
+        command: str, data: dict[str, Any]
+    ) -> None:
+        """Only a boolean true without the known incomplete marker is an ACK."""
+        if data.get("msg") == "file empty":
+            raise Troy2EmptyCommandError(
+                f"TRO.Y incomplete {command} acknowledgement: file empty"
+            )
+        if data.get("result") is True:
+            return
+        if data.get("result") is False:
+            # Rejection is consistent with a stale address, not proof of one.
             raise Troy2NodeAddressError(f"TRO.Y rejected {command} command: {data}")
+        raise Troy2TransientCommandError(
+            f"TRO.Y incomplete {command} acknowledgement: {data}"
+        )
+
+    async def async_resolve_wireless_node(self) -> bool:
+        """Resolve one address in one locked transaction; report whether it changed."""
+        async with self._context.lock:
+            return await self._async_resolve_wireless_node()
+
+    async def _async_resolve_wireless_node(self) -> bool:
+        data = await self._async_request(
+            {"cmd": "71", "int1": "31", "str1": self._shade.native_id}
+        )
+        node = data.get("node")
+        normalized = node.upper().removeprefix("0X") if isinstance(node, str) else ""
+        if (
+            data.get("msg") == "file empty"
+            or data.get("result") is False
+            or len(normalized) != 4
+            or any(char not in "0123456789ABCDEF" for char in normalized)
+        ):
+            raise Troy2NodeDiscoveryError(
+                f"Unable to re-resolve wireless node for {self._shade.native_id}: {data}"
+            )
+        changed = normalized != self._node_id
+        self._node_id = normalized
+        return changed
 
     async def _async_wired_command(self, command: str) -> None:
         address = self._wired_address()
@@ -556,7 +629,7 @@ async def _async_request(
             response.raise_for_status()
             data = await response.json(content_type=None)
         if not isinstance(data, dict):
-            raise Troy2Error(f"Unexpected response type: {type(data).__name__}")
+            raise Troy2IncompleteResponseError(f"Unexpected response type: {type(data).__name__}")
         successful = True
     except TimeoutError as err:
         raise Troy2TimeoutError("TRO.Y request timed out after 10 seconds") from err
@@ -568,7 +641,7 @@ async def _async_request(
             f"{str(err) or type(err).__name__}"
         ) from err
     except ValueError as err:
-        raise Troy2Error(f"Invalid JSON response from TRO.Y 2 at {host}: {err}") from err
+        raise Troy2IncompleteResponseError(f"Invalid JSON response from TRO.Y 2 at {host}: {err}") from err
     except RuntimeError as err:
         # aiohttp raises RuntimeError("Session is closed") during an orderly
         # Home Assistant shutdown. Normalize only that known session state;
