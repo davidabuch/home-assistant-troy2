@@ -79,7 +79,7 @@ This integration periodically reconciles with TRO.Y so Home Assistant can follow
 
 ## Target release
 
-**Version 0.3.21** retains the v0.3.20 closed-loop wireless target recovery and confirms contradictory position reports before declaring interruption.
+**Version 0.3.22** retains closed-loop wireless target recovery and confirms initial positions for concurrent targets before sibling motor transmissions. Uncertain preflight position changes still interrupt the session.
 
 The current implementation includes:
 
