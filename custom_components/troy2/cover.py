@@ -14,6 +14,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .api import Troy2Error
 from .const import DOMAIN
 from .coordinator import Troy2ControllerRuntime
 
@@ -129,7 +130,10 @@ class Troy2Shade(CoordinatorEntity[Troy2ControllerRuntime], CoverEntity):
         """Wait for controller-observed target with bounded wireless recovery."""
         if self._api.shade.wired:
             raise HomeAssistantError("Verified target recovery requires a wireless shade")
-        await self.coordinator.async_ensure_position(self._shade_id, position)
+        try:
+            await self.coordinator.async_ensure_position(self._shade_id, position)
+        except Troy2Error as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def async_set_wired_speeds(
         self,

@@ -146,6 +146,7 @@ class _CommandRequest:
     retry_queued: bool = False
     verify_target: bool = False
     preflight_done: bool = False
+    preflight_sample_attempted: bool = False
     last_observed_position: int | None = None
     last_observation_at: float | None = None
     motion_seen: bool = False
@@ -470,12 +471,15 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
                     ):
                         self._exhaust_recovery(state, command)
                 due_state = self._select_due_state(now)
-                command_allowed = self._commands and (
+                command = self._select_queued_command()
+                command_allowed = command is not None and (
                     due_state is None
                     or self._consecutive_commands < _MAX_CONSECUTIVE_COMMANDS
                 )
                 if command_allowed:
-                    self._active_command = self._commands.popleft()
+                    assert command is not None
+                    self._commands.remove(command)
+                    self._active_command = command
                     try:
                         await self._async_execute_command(self._active_command)
                     except asyncio.CancelledError:
@@ -504,12 +508,42 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         except asyncio.CancelledError:
             return
 
+    def _unsampled_preflight(self, state: _ShadeRuntimeState) -> bool:
+        command = state.recovery
+        return (
+            command is not None
+            and command.verify_target
+            and not command.preflight_sample_attempted
+            and self._command_is_current(state, command)
+        )
+
+    def _select_queued_command(self) -> _CommandRequest | None:
+        """Prepare concurrent targets before transmitting sibling commands."""
+        if not self._commands:
+            return None
+        first = self._commands[0]
+        if not first.verify_target or not first.preflight_done:
+            return first
+
+        # Complete queued initial registrations and let ordinary commands
+        # (including STOP) through the barrier. A sibling whose first poll
+        # failed must not prevent other targets from proceeding indefinitely.
+        for candidate in self._commands:
+            if not candidate.verify_target or not candidate.preflight_done:
+                return candidate
+        if any(self._unsampled_preflight(state) for state in self._states.values()):
+            return None
+        return first
+
     def _select_due_state(self, now: float) -> _ShadeRuntimeState | None:
         if self.context.poll_not_before > monotonic():
             return None
         due = [state for state in self._states.values() if state.next_poll_due <= now]
         if not due:
             return None
+        preflights = [state for state in due if self._unsampled_preflight(state)]
+        if preflights:
+            return min(preflights, key=lambda state: (state.next_poll_due, state.order))
         moving = [state for state in due if state.rapid_polling]
         idle = [state for state in due if not state.rapid_polling]
         # Give rapid observation priority, but alternate with due idle work so
@@ -1045,6 +1079,9 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         if state.recovery is not None and state.recovery.needs_lookup:
             await self._async_recovery_lookup(state, state.recovery)
             return
+        if self._unsampled_preflight(state):
+            assert state.recovery is not None
+            state.recovery.preflight_sample_attempted = True
         try:
             position = await state.api.async_get_position()
         except Troy2Error as err:

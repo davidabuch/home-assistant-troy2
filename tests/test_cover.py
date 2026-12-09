@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.troy2.api import Troy2Error
 from custom_components.troy2.cover import Troy2Shade
@@ -107,3 +108,11 @@ def test_verified_target_receipt_exposed_to_automation():
     entity, coordinator = _entity()
     coordinator.shade_snapshot.return_value.command_verified_target = 25
     assert entity.extra_state_attributes["command_verified_target"] == 25
+
+
+@pytest.mark.asyncio
+async def test_verified_service_reports_expected_failure_to_home_assistant() -> None:
+    entity, coordinator = _entity()
+    coordinator.async_ensure_position.side_effect = Troy2Error("target interrupted")
+    with pytest.raises(HomeAssistantError, match="target interrupted"):
+        await entity.async_ensure_position(25)
