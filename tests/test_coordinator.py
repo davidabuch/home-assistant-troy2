@@ -11,9 +11,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_components.troy2.api import (
-    Troy2ControllerContext,
     Troy2CommandRecoveryError,
     Troy2CommandSupersededError,
+    Troy2ControllerContext,
     Troy2EmptyCommandError,
     Troy2Error,
     Troy2NodeAddressError,

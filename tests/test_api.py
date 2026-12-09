@@ -8,19 +8,19 @@ from unittest.mock import AsyncMock, call
 import pytest
 
 from custom_components.troy2.api import (
+    _async_request,
+    normalize_host,
     Troy2Api,
     Troy2ConnectionError,
     Troy2ControllerContext,
     Troy2DiscoveryError,
     Troy2EmptyCommandError,
     Troy2Error,
-    Troy2NodeDiscoveryError,
-    Troy2TransientCommandError,
     Troy2HubApi,
+    Troy2NodeDiscoveryError,
     Troy2ShadeDescription,
+    Troy2TransientCommandError,
     Troy2TransientPositionError,
-    _async_request,
-    normalize_host,
 )
 
 
