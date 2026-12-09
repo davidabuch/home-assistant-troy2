@@ -98,6 +98,19 @@ class Troy2Shade(CoordinatorEntity[Troy2ControllerRuntime], CoverEntity):
             == "closing"
         )
 
+    @property
+    def extra_state_attributes(self) -> dict:
+        """Compact outcome evidence, independent of communication availability."""
+        snapshot = self.coordinator.shade_snapshot(self._shade_id)
+        return {
+            "command_status": snapshot.command_status,
+            "command_failure_category": snapshot.command_failure_category,
+            "command_failures": snapshot.command_failures,
+            "command_attempts": snapshot.command_attempts,
+            "command_acknowledged": snapshot.command_acknowledged,
+            "command_recovered": snapshot.command_recovered,
+        }
+
     async def async_open_cover(self, **kwargs) -> None:
         await self.coordinator.async_open(self._shade_id)
 
