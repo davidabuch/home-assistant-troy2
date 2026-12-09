@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.21
+
+- Field commissioning follow-up: one wireless opening reported 85%, 81%, then 100%; v0.3.20 incorrectly classified the single backward report as a confirmed interruption.
+- Disqualify replay immediately after contradictory position evidence, while allowing a brief observation-only confirmation window (three samples spanning at least six seconds). Preserve immediate cancellation for explicit newer HA commands.
+- Confirm target attainment if subsequent accepted telemetry reaches the target. Persistent contradictory reports still terminate the session and no motor replay follows observed motion or contradiction.
+- Add the exact field sequence and a no-replay regression after a contradictory sample; retain sustained reversal coverage.
+
 ## v0.3.20
 
 - Add opt-in `troy2.ensure_position` for closed-loop wireless positioning. The caller completes only after a fresh controller-observed target or an explicit error.
