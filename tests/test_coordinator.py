@@ -1251,6 +1251,9 @@ async def test_ensure_reversal_after_progress_is_interrupted(hass):
         await _poll_at(runtime, clock, [2])
         apis[0].async_get_position.return_value = 50
         await _poll_at(runtime, clock, [4])
+        assert not task.done()
+        assert not runtime._commands
+        await _poll_at(runtime, clock, [7, 10])
         with pytest.raises(Troy2CommandSupersededError):
             await task
         assert runtime.shade_snapshot("000000").command_status == "interrupted"
@@ -1382,5 +1385,40 @@ async def test_ordinary_target_observation_cannot_issue_verified_receipt(hass):
         await _poll_at(runtime, clock, [24])
         assert runtime.shade_snapshot("000000").command_status == "target_observed"
         assert runtime.shade_snapshot("000000").command_verified_target is None
+    finally:
+        await runtime.async_shutdown()
+
+
+async def test_field_single_backward_sample_then_target_does_not_fail_or_replay(hass):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass)
+    try:
+        task = await _submit_verified(runtime, runtime.async_ensure_position("000000", 100))
+        for now, position in [(2, 31), (7, 46), (9, 54), (11, 62),
+                              (13, 70), (15, 78), (17, 85), (19, 81)]:
+            apis[0].async_get_position.return_value = position
+            await _poll_at(runtime, clock, [now])
+            assert not task.done()
+            assert not runtime._commands
+        apis[0].async_get_position.return_value = 100
+        await _poll_at(runtime, clock, [21])
+        await task
+        assert runtime.shade_snapshot("000000").command_verified_target == 100
+        assert apis[0].async_open.await_count == 1
+    finally:
+        await runtime.async_shutdown()
+
+
+async def test_contrary_sample_never_reenables_retry_even_if_position_recovers(hass):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass)
+    try:
+        task = await _submit_verified(runtime, runtime.async_ensure_position("000000", 100))
+        apis[0].async_get_position.return_value = 20
+        await _poll_at(runtime, clock, [2])
+        apis[0].async_get_position.return_value = 25
+        await _poll_at(runtime, clock, [4, 24, 44, 64, 84, 94])
+        with pytest.raises(Troy2CommandRecoveryError):
+            await task
+        assert apis[0].async_open.await_count == 1
+        assert not runtime._commands
     finally:
         await runtime.async_shutdown()

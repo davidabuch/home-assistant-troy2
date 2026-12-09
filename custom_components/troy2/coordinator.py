@@ -54,6 +54,8 @@ _VERIFIED_DEADLINE_SECONDS = 300
 _VERIFIED_MAX_ATTEMPTS = 3
 _VERIFIED_MAX_POLL_GAP_SECONDS = 25
 _VERIFIED_MIN_OBSERVATIONS = 4
+_VERIFIED_REVERSAL_CONFIRM_SECONDS = 6
+_VERIFIED_REVERSAL_MIN_OBSERVATIONS = 3
 
 
 @dataclass(slots=True)
@@ -147,6 +149,8 @@ class _CommandRequest:
     last_observed_position: int | None = None
     last_observation_at: float | None = None
     motion_seen: bool = False
+    contrary_since: float | None = None
+    contrary_observations: int = 0
     failure_recorded: bool = False
 
 
@@ -776,6 +780,8 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         )
         command.last_observed_position = state.position
         command.last_observation_at = None
+        command.contrary_since = None
+        command.contrary_observations = 0
         command.observe_since = None
         command.observations = 0
         command.retry_queued = False
@@ -804,6 +810,8 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
             command.observations = 0
             command.retry_queued = False
             command.last_observation_at = None
+            command.contrary_since = None
+            command.contrary_observations = 0
             if command.deadline is not None and now >= command.deadline:
                 self._exhaust_recovery(state, command)
             return
@@ -843,11 +851,33 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
                 previous < position < target or target < position < previous
             )
             if not toward:
-                self._finish_recovery(
-                    state, command, "interrupted",
-                    Troy2CommandSupersededError("Incompatible observed shade motion"),
-                )
+                # Field telemetry: 85 -> 81 -> 100 during one opening.
+                # A contrary sample immediately disqualifies retransmission,
+                # but is not by itself proof of homeowner intervention.
+                command.motion_seen = True
+                command.retry_queued = False
+                command.observe_since = None
+                command.observations = 0
+                if (
+                    command.contrary_since is None
+                    or command.last_observation_at is None
+                    or now - command.last_observation_at > _VERIFIED_MAX_POLL_GAP_SECONDS
+                ):
+                    command.contrary_since = now
+                    command.contrary_observations = 0
+                command.contrary_observations += 1
+                command.last_observation_at = now
+                if (
+                    command.contrary_observations >= _VERIFIED_REVERSAL_MIN_OBSERVATIONS
+                    and now - command.contrary_since >= _VERIFIED_REVERSAL_CONFIRM_SECONDS
+                ):
+                    self._finish_recovery(
+                        state, command, "interrupted",
+                        Troy2CommandSupersededError("Confirmed incompatible shade position reports"),
+                    )
                 return
+            command.contrary_since = None
+            command.contrary_observations = 0
             command.motion_seen = True
             command.retry_queued = False
             command.observe_since = now
@@ -858,6 +888,14 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
             state.command_status = "movement_observed"
             self._publish_command_state()
             return
+
+        # A return to the last compatible position clears a transient
+        # contradictory report, but never restores replay eligibility.
+        if command.contrary_since is not None:
+            command.contrary_since = None
+            command.contrary_observations = 0
+            command.observe_since = None
+            command.observations = 0
 
         # No motion is not proof of failure. Require continuous recent samples
         # for the full quiet period. A missed/invalid sample restarts the window.
