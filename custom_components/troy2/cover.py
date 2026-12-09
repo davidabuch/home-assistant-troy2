@@ -124,6 +124,12 @@ class Troy2Shade(CoordinatorEntity[Troy2ControllerRuntime], CoverEntity):
         position = int(kwargs[ATTR_POSITION])
         await self.coordinator.async_set_position(self._shade_id, position)
 
+    async def async_ensure_position(self, position: int) -> None:
+        """Wait for controller-observed target with bounded wireless recovery."""
+        if self._api.shade.wired:
+            raise HomeAssistantError("Verified target recovery requires a wireless shade")
+        await self.coordinator.async_ensure_position(self._shade_id, position)
+
     async def async_set_wired_speeds(
         self,
         up_speed: int,

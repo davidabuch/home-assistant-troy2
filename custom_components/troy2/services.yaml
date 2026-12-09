@@ -31,3 +31,20 @@ set_wired_speeds:
           max: 25
           step: 1
           mode: box
+
+ensure_position:
+  target:
+    entity:
+      domain: cover
+      integration: troy2
+  fields:
+    position:
+      required: true
+      example: 25
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+          mode: slider

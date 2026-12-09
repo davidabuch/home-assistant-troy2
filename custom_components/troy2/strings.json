@@ -40,6 +40,16 @@
           "description": "Rolling speed used by the motor's slow movement mode."
         }
       }
+    },
+    "ensure_position": {
+      "name": "Ensure wireless shade position",
+      "description": "Wait for the observed target position with bounded recovery. Only retries a shade with fresh unchanged position evidence. Newer Home Assistant commands cancel the request.",
+      "fields": {
+        "position": {
+          "name": "Position",
+          "description": "Target Home Assistant shade position, from fully closed (0) to fully open (100)."
+        }
+      }
     }
   }
 }

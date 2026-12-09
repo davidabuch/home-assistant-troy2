@@ -6,6 +6,7 @@ PLATFORMS = ["cover"]
 CONTROLLER_TITLE = "TRO.Y 2 Shade Controller"
 INTEGRATION_VERSION = "0.3.19"
 
+SERVICE_ENSURE_POSITION = "ensure_position"
 SERVICE_SET_WIRED_SPEEDS = "set_wired_speeds"
 
 ATTR_UP_SPEED = "up_speed"

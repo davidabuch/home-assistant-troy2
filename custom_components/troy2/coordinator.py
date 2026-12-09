@@ -46,6 +46,15 @@ _RECOVERY_POLL_SECONDS = 2
 _MAX_COMMAND_ATTEMPTS = 2
 _MAX_LOOKUP_ATTEMPTS = 2
 
+# Explicit automation-only target sessions have one shared retry budget.
+# A stopped shade after observed progress may be a native STOP or obstruction.
+# Do not replay that motion without a new explicit request.
+_VERIFIED_OBSERVATION_SECONDS = 90
+_VERIFIED_DEADLINE_SECONDS = 300
+_VERIFIED_MAX_ATTEMPTS = 3
+_VERIFIED_MAX_POLL_GAP_SECONDS = 25
+_VERIFIED_MIN_OBSERVATIONS = 4
+
 
 @dataclass(slots=True)
 class _ShadeRuntimeState:
@@ -131,6 +140,12 @@ class _CommandRequest:
     observe_since: float | None = None
     observations: int = 0
     retry_queued: bool = False
+    verify_target: bool = False
+    preflight_done: bool = False
+    last_observed_position: int | None = None
+    last_observation_at: float | None = None
+    motion_seen: bool = False
+    failure_recorded: bool = False
 
 
 class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
@@ -342,6 +357,29 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
             track_movement=True,
         )
 
+    async def async_ensure_position(self, shade_id: str, position: int) -> None:
+        """Complete only on a fresh observed wireless target or explicit failure."""
+        if self._states[shade_id].api.shade.wired:
+            raise Troy2Error("Verified target recovery is supported on wireless shades only")
+        if not 0 <= position <= 100:
+            raise Troy2Error("Verified target position must be between 0 and 100")
+
+        async def operation(api: Troy2Api) -> None:
+            if position == 100:
+                await api.async_open(recover_node=False)
+            elif position == 0:
+                await api.async_close(recover_node=False)
+            else:
+                await api.async_set_position(position, recover_node=False)
+
+        await self._async_submit_command(
+            shade_id,
+            operation,
+            target_position=position,
+            track_movement=True,
+            verify_target=True,
+        )
+
     async def async_set_wired_speeds(
         self,
         shade_id: str,
@@ -366,6 +404,7 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         target_position: int | None = None,
         direction: str | None = None,
         track_movement: bool = False,
+        verify_target: bool = False,
     ) -> None:
         if self._stopping or not self.scheduler_running:
             raise Troy2ShutdownError("TRO.Y controller runtime is not running")
@@ -390,6 +429,8 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
                 direction=direction,
                 track_movement=track_movement,
                 generation=state.command_generation,
+                verify_target=verify_target,
+                deadline=self._clock() + _VERIFIED_DEADLINE_SECONDS if verify_target else None,
             )
         )
         self._wake.set()
@@ -405,6 +446,15 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         try:
             while not self._stopping:
                 now = self._clock()
+                for state in self._states.values():
+                    command = state.recovery
+                    if (
+                        command is not None
+                        and command.verify_target
+                        and command.deadline is not None
+                        and now >= command.deadline
+                    ):
+                        self._exhaust_recovery(state, command)
                 due_state = self._select_due_state(now)
                 command_allowed = self._commands and (
                     due_state is None
@@ -466,6 +516,16 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         poll_delay = self.context.poll_not_before - monotonic()
         if poll_delay > 0:
             delay = max(delay, poll_delay)
+        # A target deadline is independent of poll backoff and controller deferral.
+        deadlines = [
+            command.deadline
+            for state in self._states.values()
+            if (command := state.recovery) is not None
+            and command.verify_target
+            and command.deadline is not None
+        ]
+        if deadlines:
+            delay = min(delay, max(0.0, min(deadlines) - now))
         self._wake.clear()
         try:
             await asyncio.wait_for(self._wake.wait(), timeout=delay)
@@ -495,9 +555,15 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         if state.recovery is command:
             state.recovery = None
         state.command_status = status
-        if status in ("target_observed", "movement_observed", "acknowledged"):
+        if command.verify_target:
+            self._stop_movement(state)
+            if status == "target_observed":
+                state.command_recovered = command.attempts > 1 or (
+                    command.attempts > 0 and not state.command_acknowledged
+                )
+        elif status in ("target_observed", "movement_observed", "acknowledged"):
             state.command_recovered = True
-        elif status == "recovery_exhausted":
+        if status == "recovery_exhausted":
             _LOGGER.warning(
                 "TRO.Y wireless shade command recovery exhausted (%s)",
                 state.command_failure_category,
@@ -512,6 +578,8 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
     def _exhaust_recovery(
         self, state: _ShadeRuntimeState, command: _CommandRequest
     ) -> None:
+        if command.verify_target:
+            self._record_verified_failure(state, command)
         self._finish_recovery(
             state,
             command,
@@ -531,7 +599,10 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
                     Troy2CommandSupersededError("Newer shade command superseded dispatch")
                 )
             return
-        if command.attempts:
+        if command.verify_target:
+            if not self._prepare_verified_dispatch(state, command):
+                return
+        elif command.attempts:
             # A newer command, a fresh poll, or a cancellation can invalidate
             # a queued retry between its eligibility decision and dispatch.
             if state.recovery is not command or not command.retry_queued:
@@ -557,6 +628,9 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
             state.command_acknowledged = False
             state.command_recovered = False
         command.attempts += 1
+        command.failure_recorded = False
+        if command.verify_target:
+            state.command_acknowledged = False
         state.command_attempts = command.attempts
         state.command_status = "dispatching"
         state.last_attempt = self._clock()
@@ -578,6 +652,7 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
                 return
             state.command_failure_category = err.category
             state.command_failures += 1
+            command.failure_recorded = True
             if wireless and isinstance(
                 err,
                 (Troy2IncompleteResponseError, Troy2NodeAddressError, Troy2ConnectionError),
@@ -585,20 +660,30 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
                 if command.deadline is None:
                     command.deadline = self._clock() + _RECOVERY_DEADLINE_SECONDS
                 command.needs_lookup = isinstance(err, Troy2NodeAddressError)
-                command.retry_delay = _RECOVERY_OBSERVATION_SECONDS
+                command.retry_delay = (
+                    _VERIFIED_OBSERVATION_SECONDS if command.verify_target
+                    else _RECOVERY_OBSERVATION_SECONDS
+                )
                 command.observe_since = None
                 command.observations = 0
                 command.retry_queued = False
                 state.recovery = command
                 state.command_status = "recovering"
+                if command.verify_target:
+                    self._start_movement(
+                        state, target_position=command.target_position, direction=None
+                    )
                 state.next_poll_due = self._clock() + _RECOVERY_POLL_SECONDS
                 self._publish_command_state()
                 self._wake.set()
                 return
-            state.command_status = "failed"
-            self._publish_command_state()
-            if not command.future.done():
-                command.future.set_exception(err)
+            if command.verify_target:
+                self._finish_recovery(state, command, "failed", err)
+            else:
+                state.command_status = "failed"
+                self._publish_command_state()
+                if not command.future.done():
+                    command.future.set_exception(err)
         except Exception as err:
             if not command.future.done():
                 command.future.set_exception(err)
@@ -620,9 +705,186 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
                     target_position=command.target_position,
                     direction=command.direction,
                 )
+            if command.verify_target:
+                # Unlike a normal HA cover action, keep the caller pending until
+                # a fresh observed target or a bounded, explicit failure.
+                state.recovery = command
+                command.retry_delay = _VERIFIED_OBSERVATION_SECONDS
+                command.observe_since = None
+                command.observations = 0
+                self._publish_command_state()
+                return
             self._publish_command_state()
             if not command.future.done():
                 command.future.set_result(None)
+
+    def _prepare_verified_dispatch(
+        self, state: _ShadeRuntimeState, command: _CommandRequest
+    ) -> bool:
+        """Preflight and revalidate queued attempts on the single worker."""
+        now = self._clock()
+        if command.deadline is not None and now >= command.deadline:
+            self._exhaust_recovery(state, command)
+            return False
+        if not command.preflight_done:
+            command.baseline = state.position
+            state.command_baseline = state.position
+            state.command_target = command.target_position
+            state.command_attempts = 0
+            state.command_acknowledged = False
+            state.command_recovered = False
+            state.command_failure_category = None
+            state.command_status = "verifying"
+            state.recovery = command
+            state.next_poll_due = now
+            self._publish_command_state()
+            return False
+        if state.recovery is not command or not command.retry_queued:
+            return False
+        if (
+            state.position != command.baseline
+            or state.position_observed_at is None
+            or now - state.position_observed_at > 10
+            or state.verification_required
+        ):
+            command.retry_queued = False
+            command.observe_since = None
+            command.observations = 0
+            state.next_poll_due = now
+            return False
+        if command.attempts >= _VERIFIED_MAX_ATTEMPTS:
+            self._exhaust_recovery(state, command)
+            return False
+        assert command.target_position is not None
+        assert state.position is not None
+        if state.position == command.target_position:
+            self._finish_recovery(state, command, "target_observed")
+            return False
+        command.direction = (
+            "opening" if command.target_position > state.position else "closing"
+        )
+        command.last_observed_position = state.position
+        command.last_observation_at = None
+        command.observe_since = None
+        command.observations = 0
+        command.retry_queued = False
+        state.recovery = None
+        return True
+
+    def _record_verified_failure(
+        self, state: _ShadeRuntimeState, command: _CommandRequest
+    ) -> None:
+        if not command.failure_recorded:
+            state.command_failures += 1
+            state.command_failure_category = (
+                "target_unverified" if command.attempts else "position_unverified"
+            )
+            command.failure_recorded = True
+
+    def _observe_verified_target(
+        self, state: _ShadeRuntimeState, command: _CommandRequest, position: int | None
+    ) -> None:
+        """Close the loop using accepted, fresh observations, not ACKs."""
+        now = self._clock()
+        target = command.target_position
+        assert target is not None
+        if position is None:
+            command.observe_since = None
+            command.observations = 0
+            command.retry_queued = False
+            command.last_observation_at = None
+            if command.deadline is not None and now >= command.deadline:
+                self._exhaust_recovery(state, command)
+            return
+        if command.deadline is not None and now >= command.deadline:
+            if position == target and command.attempts:
+                self._finish_recovery(state, command, "target_observed")
+            else:
+                self._exhaust_recovery(state, command)
+            return
+        if not command.attempts:
+            if command.baseline is not None and position != command.baseline:
+                self._finish_recovery(
+                    state, command, "interrupted",
+                    Troy2CommandSupersededError("Position changed during target preflight"),
+                )
+                return
+            if position == target:
+                self._finish_recovery(state, command, "target_observed")
+                return
+            command.baseline = position
+            state.command_baseline = position
+            command.preflight_done = True
+            if not command.retry_queued:
+                command.retry_queued = True
+                self._commands.append(command)
+                self._wake.set()
+            return
+
+        previous = command.last_observed_position
+        if position == target:
+            self._finish_recovery(state, command, "target_observed")
+            return
+        if previous is not None and position != previous:
+            # A reversal relative to the *last* report (not the initial baseline)
+            # or overshooting the target is incompatible with this session.
+            toward = (
+                previous < position < target or target < position < previous
+            )
+            if not toward:
+                self._finish_recovery(
+                    state, command, "interrupted",
+                    Troy2CommandSupersededError("Incompatible observed shade motion"),
+                )
+                return
+            command.motion_seen = True
+            command.retry_queued = False
+            command.observe_since = now
+            command.observations = 1
+            command.last_observed_position = position
+            command.last_observation_at = now
+            state.movement_direction = command.direction
+            state.command_status = "movement_observed"
+            self._publish_command_state()
+            return
+
+        # No motion is not proof of failure. Require continuous recent samples
+        # for the full quiet period. A missed/invalid sample restarts the window.
+        if (
+            command.last_observation_at is None
+            or now - command.last_observation_at > _VERIFIED_MAX_POLL_GAP_SECONDS
+        ):
+            command.observe_since = None
+            command.observations = 0
+            command.retry_queued = False
+        command.last_observation_at = now
+        command.last_observed_position = position
+        if command.observe_since is None:
+            command.observe_since = now
+            command.observations = 1
+            return
+        command.observations += 1
+        if command.needs_lookup or command.retry_queued:
+            return
+        delay = command.retry_delay
+        needed = (
+            2 if delay == _RECOVERY_ADDRESS_OBSERVATION_SECONDS
+            else _VERIFIED_MIN_OBSERVATIONS
+        )
+        if now - command.observe_since < delay or command.observations < needed:
+            return
+        if command.motion_seen or command.attempts >= _VERIFIED_MAX_ATTEMPTS:
+            # After progress, a stable short-of-target position may be a native
+            # manual STOP or physical obstruction. Do not silently restart it.
+            self._exhaust_recovery(state, command)
+            return
+        self._record_verified_failure(state, command)
+        state.command_status = "recovering"
+        state.movement_direction = None
+        command.retry_queued = True
+        self._commands.append(command)
+        self._publish_command_state()
+        self._wake.set()
 
     async def _async_recovery_lookup(
         self, state: _ShadeRuntimeState, command: _CommandRequest
@@ -665,6 +927,9 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         """Only fresh accepted position observations may qualify a replay."""
         command = state.recovery
         if command is None or not self._command_is_current(state, command):
+            return
+        if command.verify_target:
+            self._observe_verified_target(state, command, position)
             return
         now = self._clock()
         target = command.target_position
@@ -738,8 +1003,10 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
             if err.shutdown:
                 return
             self._record_failure(state, err)
+            verified = state.recovery is not None and state.recovery.verify_target
             self._observe_recovery(state, None)
-            self._update_movement_after_failure(state)
+            if not verified:
+                self._update_movement_after_failure(state)
         else:
             now = self._clock()
             if (
@@ -759,8 +1026,10 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
                     # verified. Keep the last published position and any
                     # per-shade recovery/availability requirement intact.
                     self._record_success(state, verifies_state=False)
+                    verified = state.recovery is not None and state.recovery.verify_target
                     self._observe_recovery(state, None)
-                    self._update_movement_after_failure(state)
+                    if not verified:
+                        self._update_movement_after_failure(state)
                     return
                 _LOGGER.debug(
                     "TRO.Y unexpected wireless closed position confirmed after %.1fs",
@@ -775,8 +1044,10 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
             state.position = position
             state.position_observed_at = now
             self._record_success(state)
+            verified = state.recovery is not None and state.recovery.verify_target
             self._observe_recovery(state, position)
-            self._update_movement_after_position(state, position)
+            if not verified:
+                self._update_movement_after_position(state, position)
         finally:
             interval = (
                 _RECOVERY_POLL_SECONDS
@@ -787,6 +1058,12 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
             )
             interval = max(interval, self._failure_poll_backoff(state))
             state.next_poll_due = self._clock() + interval
+            if (
+                (command := state.recovery) is not None
+                and command.verify_target
+                and command.deadline is not None
+            ):
+                state.next_poll_due = min(state.next_poll_due, command.deadline)
 
     def _record_success(
         self,
