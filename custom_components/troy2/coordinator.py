@@ -534,7 +534,7 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         if command.attempts:
             # A newer command, a fresh poll, or a cancellation can invalidate
             # a queued retry between its eligibility decision and dispatch.
-            if state.recovery is not command:
+            if state.recovery is not command or not command.retry_queued:
                 return
             if command.deadline is not None and self._clock() >= command.deadline:
                 self._exhaust_recovery(state, command)
@@ -713,7 +713,9 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
             command.observations = 1
             return
         command.observations += 1
-        delay = _RECOVERY_ADDRESS_OBSERVATION_SECONDS if target is None else command.retry_delay
+        if target is None and command.retry_delay != _RECOVERY_ADDRESS_OBSERVATION_SECONDS:
+            return
+        delay = command.retry_delay
         needed = 3 if delay == _RECOVERY_OBSERVATION_SECONDS else 2
         if now - command.observe_since >= delay and command.observations >= needed:
             command.retry_queued = True

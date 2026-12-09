@@ -33,6 +33,12 @@ def _entity(*, node_id: str | None = "1234", legacy_node: str = "1234"):
         position=50,
         available=True,
         movement_direction=None,
+        command_status="target_unverified",
+        command_failure_category="target_unverified",
+        command_failures=1,
+        command_attempts=1,
+        command_acknowledged=True,
+        command_recovered=False,
     )
     coordinator.async_open = AsyncMock()
     coordinator.async_close = AsyncMock()
@@ -79,3 +85,10 @@ async def test_stop_replaces_only_this_shades_tracker() -> None:
     await entity.async_stop_cover()
 
     coordinator.async_stop.assert_awaited_once_with("00124B0000000001")
+
+
+def test_acknowledged_cover_does_not_claim_physical_success():
+    entity, _ = _entity()
+    assert entity.current_cover_position == 50
+    assert entity.extra_state_attributes["command_status"] == "target_unverified"
+    assert entity.extra_state_attributes["command_acknowledged"]

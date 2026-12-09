@@ -45,6 +45,9 @@ async def test_diagnostics_are_observable_and_omit_household_identifiers(hass) -
     )
     first, second = runtime._states.values()
     first.position = 50
+    first.command_status = "recovery_exhausted"
+    first.command_failure_category = "file_empty_command"
+    first.command_failures = 2
     first.last_success = 98.766
     first.last_attempt = 99.0
     first.poll_lateness = 2.25
@@ -78,6 +81,8 @@ async def test_diagnostics_are_observable_and_omit_household_identifiers(hass) -
     assert controller["maximum_poll_lateness_seconds"] == 4.5
     assert diagnostics["shades"][0]["last_success_age_seconds"] == 1.2
     assert diagnostics["shades"][0]["poll_lateness_seconds"] == 2.2
+    assert diagnostics["shades"][0]["command_status"] == "recovery_exhausted"
+    assert diagnostics["shades"][0]["command_failures"] == 2
     assert diagnostics["shades"][1]["failure_episode_age_seconds"] == 4.0
     assert diagnostics["shades"][1]["failure_category"] == "timeout"
     assert diagnostics["shades"][1]["failure_poll_backoff_seconds"] == 80.0
