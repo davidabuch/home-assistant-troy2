@@ -44,6 +44,7 @@ def _entity(*, node_id: str | None = "1234", legacy_node: str = "1234"):
     coordinator.async_close = AsyncMock()
     coordinator.async_stop = AsyncMock()
     coordinator.async_set_position = AsyncMock()
+    coordinator.async_ensure_position = AsyncMock()
     coordinator.async_set_wired_speeds = AsyncMock()
     entry = SimpleNamespace(data={"node_id": legacy_node})
     return Troy2Shade(coordinator, entry, api.shade.native_id), coordinator
@@ -92,3 +93,10 @@ def test_acknowledged_cover_does_not_claim_physical_success():
     assert entity.current_cover_position == 50
     assert entity.extra_state_attributes["command_status"] == "target_unverified"
     assert entity.extra_state_attributes["command_acknowledged"]
+
+
+@pytest.mark.asyncio
+async def test_verified_position_service_delegates_to_runtime() -> None:
+    entity, coordinator = _entity()
+    await entity.async_ensure_position(25)
+    coordinator.async_ensure_position.assert_awaited_once_with("00124B0000000001", 25)

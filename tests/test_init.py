@@ -12,6 +12,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.troy2 import (
     _async_discover_shades,
+    async_setup,
     async_setup_entry,
     async_unload_entry,
 )
@@ -217,3 +218,10 @@ async def test_discovery_success_with_bad_shades_does_not_block_setup(hass) -> N
         for api in runtime.apis
     )
     await runtime.async_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_registers_verified_target_service(hass) -> None:
+    assert await async_setup(hass, {})
+    assert hass.services.has_service(DOMAIN, "ensure_position")
+    assert hass.services.has_service(DOMAIN, "set_wired_speeds")

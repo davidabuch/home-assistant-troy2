@@ -698,7 +698,7 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
                 return
             state.command_acknowledged = True
             state.command_status = "acknowledged"
-            state.command_recovered = command.attempts > 1
+            state.command_recovered = command.attempts > 1 and not command.verify_target
             if command.track_movement:
                 self._start_movement(
                     state,

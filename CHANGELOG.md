@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.20
+
+- Add opt-in `troy2.ensure_position` for closed-loop wireless positioning. The caller completes only after a fresh controller-observed target or an explicit error.
+- Verify each shade independently and skip transmission when a fresh poll confirms the target already holds.
+- Share one three-command budget across ambiguous responses, stale-address recovery and acknowledged commands with no observed movement. Require 90 seconds of continuous accepted observations before a normal replay, within a five-minute session.
+- Cancel superseded or cancelled sessions; stop on incompatible motion and fail closed after a shade moves but stops short, because a native STOP or obstruction cannot reliably be distinguished from a failure.
+- Preserve ordinary cover actions and wired behavior. No independent automation-level replay loop is required.
+- Add regression cases for successful target attainment, no-motion retries, mixed outcomes, unchanged/missing telemetry, motion reversal, stale address, retry exhaustion, cancellation, shutdown and service registration.
+
 ## v0.3.19
 
 - Treat wireless `file empty` and incomplete responses as ambiguous delivery, not confirmed acknowledgement or proof of stale NWK address.

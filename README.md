@@ -79,7 +79,7 @@ This integration periodically reconciles with TRO.Y so Home Assistant can follow
 
 ## Target release
 
-**Version 0.3.19** adds bounded per-shade wireless command recovery and separates controller acknowledgement from observed movement and target attainment. It retains v0.3.18 wireless endpoint confirmation and invalid-position rejection.
+**Version 0.3.20** adds explicit closed-loop wireless target recovery for automations while preserving normal cover commands and the v0.3.19 scheduler.
 
 The current implementation includes:
 
@@ -155,6 +155,20 @@ data:
 Speed updates are sent independently of motor direction, so an existing Standard or Reversed motor orientation is preserved.
 
 Do not target a wireless shade; Home Assistant will reject the action.
+
+## Verified target positioning for automations
+
+Use this action for an automation that must confirm the desired wireless shade position:
+
+```yaml
+action: troy2.ensure_position
+target:
+  entity_id: cover.example_shade
+data:
+  position: 25
+```
+
+A successful action means a fresh controller position report matches the requested target (0 = closed, 100 = open); it is not a guarantee from an independent physical sensor. Multi-shade targets use independent recovery sessions. A shade already at its target is not sent another command. A command with no observed movement can be retried after 90 seconds of fresh unchanged reports, with at most three transmissions total and a five-minute recovery deadline, including ambiguous command responses. A newly resolved, changed network address allows the existing shorter recovery path. A newer Home Assistant command, caller cancellation, or integration shutdown invalidates the session. A shade that moves and then stops short, or reverses, is not blindly restarted: the controller cannot reliably distinguish a native remote STOP or obstruction from a failure. Unobservable external intervention remains a limitation. Handle service errors and verify final positions in the calling automation; do not add another replay loop. Ordinary `cover` services retain their existing responsiveness and wired RS485 behavior is unchanged.
 
 ## HomeKit and voice assistants
 
