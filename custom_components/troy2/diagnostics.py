@@ -91,6 +91,7 @@ async def async_get_config_entry_diagnostics(
                 "command_attempts": snapshot.command_attempts,
                 "command_acknowledged": snapshot.command_acknowledged,
                 "command_recovered": snapshot.command_recovered,
+                "command_verified_target": snapshot.command_verified_target,
             }
             for api, snapshot in zip(runtime.apis, snapshots, strict=True)
         ],

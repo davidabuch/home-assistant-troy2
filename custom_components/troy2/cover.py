@@ -109,6 +109,7 @@ class Troy2Shade(CoordinatorEntity[Troy2ControllerRuntime], CoverEntity):
             "command_attempts": snapshot.command_attempts,
             "command_acknowledged": snapshot.command_acknowledged,
             "command_recovered": snapshot.command_recovered,
+            "command_verified_target": snapshot.command_verified_target,
         }
 
     async def async_open_cover(self, **kwargs) -> None:

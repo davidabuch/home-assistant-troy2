@@ -39,6 +39,7 @@ def _entity(*, node_id: str | None = "1234", legacy_node: str = "1234"):
         command_attempts=1,
         command_acknowledged=True,
         command_recovered=False,
+        command_verified_target=None,
     )
     coordinator.async_open = AsyncMock()
     coordinator.async_close = AsyncMock()
@@ -100,3 +101,9 @@ async def test_verified_position_service_delegates_to_runtime() -> None:
     entity, coordinator = _entity()
     await entity.async_ensure_position(25)
     coordinator.async_ensure_position.assert_awaited_once_with("00124B0000000001", 25)
+
+
+def test_verified_target_receipt_exposed_to_automation():
+    entity, coordinator = _entity()
+    coordinator.shade_snapshot.return_value.command_verified_target = 25
+    assert entity.extra_state_attributes["command_verified_target"] == 25

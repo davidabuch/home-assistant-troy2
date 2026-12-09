@@ -1353,3 +1353,34 @@ async def test_ensure_fresh_preflight_change_cancels_instead_of_overriding(hass)
         assert not apis[0].async_open.called
     finally:
         await runtime.async_shutdown()
+
+
+async def test_verified_target_receipt_invalidated_before_new_command_dispatch(hass):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass)
+    try:
+        task = await _submit_verified(runtime, runtime.async_ensure_position("000000", 100))
+        apis[0].async_get_position.return_value = 100
+        await _poll_at(runtime, clock, [24])
+        await task
+        assert runtime.shade_snapshot("000000").command_verified_target == 100
+        newer = asyncio.create_task(runtime.async_stop("000000"))
+        await asyncio.sleep(0)
+        assert runtime.shade_snapshot("000000").command_verified_target is None
+        assert not apis[0].async_stop.called
+        await runtime._async_execute_command(runtime._commands.popleft())
+        await newer
+    finally:
+        await runtime.async_shutdown()
+
+
+async def test_ordinary_target_observation_cannot_issue_verified_receipt(hass):
+    runtime, apis, clock = await _wireless_recovery_fixture(hass)
+    try:
+        task = await _submit_and_dispatch(runtime, runtime.async_open("000000"))
+        await task
+        apis[0].async_get_position.return_value = 100
+        await _poll_at(runtime, clock, [24])
+        assert runtime.shade_snapshot("000000").command_status == "target_observed"
+        assert runtime.shade_snapshot("000000").command_verified_target is None
+    finally:
+        await runtime.async_shutdown()

@@ -90,6 +90,7 @@ class _ShadeRuntimeState:
     command_attempts: int = 0
     command_acknowledged: bool = False
     command_recovered: bool = False
+    command_verified_target: int | None = None
     command_baseline: int | None = None
     command_target: int | None = None
 
@@ -118,6 +119,7 @@ class Troy2ShadeSnapshot:
     command_attempts: int
     command_acknowledged: bool
     command_recovered: bool
+    command_verified_target: int | None
 
 
 @dataclass(slots=True)
@@ -254,6 +256,7 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
             command_attempts=state.command_attempts,
             command_acknowledged=state.command_acknowledged,
             command_recovered=state.command_recovered,
+            command_verified_target=state.command_verified_target,
         )
 
     async def async_start(self) -> None:
@@ -411,6 +414,11 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         state = self._states[shade_id]
         if track_movement and not state.api.shade.wired:
             state.command_generation += 1
+            # Clear the receipt at submission, even before the worker can
+            # dispatch a newer manual command. Automation ownership must not
+            # use a superseded session's successful receipt.
+            had_verified_target = state.command_verified_target is not None
+            state.command_verified_target = None
             if state.recovery is not None:
                 self._finish_recovery(
                     state,
@@ -419,6 +427,8 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
                     Troy2CommandSupersededError("Newer shade command superseded recovery"),
                 )
             self._stop_movement(state)
+            if had_verified_target:
+                self._publish_command_state()
         future = asyncio.get_running_loop().create_future()
         self._commands.append(
             _CommandRequest(
@@ -558,6 +568,7 @@ class Troy2ControllerRuntime(DataUpdateCoordinator[dict[str, int]]):
         if command.verify_target:
             self._stop_movement(state)
             if status == "target_observed":
+                state.command_verified_target = command.target_position
                 state.command_recovered = command.attempts > 1 or (
                     command.attempts > 0 and not state.command_acknowledged
                 )
