@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.19
+
+- Treat wireless `file empty` and incomplete responses as ambiguous delivery, not confirmed acknowledgement or proof of stale NWK address.
+- Schedule bounded recovery per shade through the controller worker, with independent address lookup and fresh position observations before replay.
+- Supersede pending wireless recovery on newer commands and cancel pending recovery on shutdown or caller cancellation.
+- Separate command acknowledgement, observed movement, observed target attainment and exhausted/unverified outcomes from communication availability.
+- Preserve existing wired control sequences and wireless position validation. Direct external controls without observable state changes cannot be attributed reliably; recovery is not proof of physical delivery.
+- Add regression coverage for incomplete responses, rediscovery, partial success, supersession, shutdown and diagnostics.
+
 ## v0.3.18
 
 - Rejected malformed wireless positions outside 0–100 instead of treating clamped values as valid endpoints.
